@@ -3092,6 +3092,10 @@ static void rcc_dcan_transmit(void *opaque)
     stl_le_p(frame.data, message->data[0]);
     stl_le_p(frame.data + 4, message->data[1]);
     if (can_bus_client_send(&s->bus_client, &frame, 1) > 0) {
+        trace_mh2p_rcc_dcan_tx(s->bus, frame.can_id & QEMU_CAN_EFF_MASK,
+                               !!(frame.can_id & QEMU_CAN_EFF_FLAG),
+                               !!(frame.can_id & QEMU_CAN_RTR_FLAG),
+                               frame.can_dlc, s->transmit_object);
         message->control &= ~(BIT(8) | BIT(15));
         if (message->control & BIT(11)) {
             message->control |= BIT(13);
