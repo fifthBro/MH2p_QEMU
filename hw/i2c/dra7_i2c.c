@@ -12,6 +12,7 @@
 #include "hw/i2c/i2c.h"
 #include "hw/i2c/dra7_i2c.h"
 #include "migration/vmstate.h"
+#include "trace.h"
 
 OBJECT_DECLARE_SIMPLE_TYPE(DRA7I2CState, DRA7_I2C)
 
@@ -41,7 +42,7 @@ struct DRA7I2CState {
     Fifo8 tx, rx;
     uint16_t sysconfig, status, enabled, wake_enabled, buffer, count, control;
     uint16_t own[4], address, prescaler, scl_low, scl_high, system_test;
-    bool clock_enabled, active;
+    bool clock_enabled, active, rx_pending;
 };
 
 static void dra7_i2c_update(DRA7I2CState *s)
@@ -53,7 +54,10 @@ static void dra7_i2c_end(DRA7I2CState *s)
 {
     i2c_end_transfer(s->bus);
     s->control &= ~(STP | MST);
-    s->status |= BF | ARDY;
+    s->status |= BF;
+    if (!s->rx_pending) {
+        s->status |= ARDY;
+    }
 }
 
 static void dra7_i2c_pump(DRA7I2CState *s)
@@ -91,11 +95,19 @@ static void dra7_i2c_pump(DRA7I2CState *s)
         if (s->active && !s->count &&
             ((s->control & TRX) || fifo8_is_empty(&s->rx))) {
             s->active = false;
-            s->status |= ARDY;
+            /* Bus completion must not expose ARDY before RX FIFO drain. */
+            s->rx_pending = !(s->control & TRX) && !fifo8_is_empty(&s->rx);
+            if (!s->rx_pending) {
+                s->status |= ARDY;
+            }
             if (s->control & STP) {
                 dra7_i2c_end(s);
             }
         }
+    }
+    if (s->rx_pending && fifo8_is_empty(&s->rx)) {
+        s->rx_pending = false;
+        s->status |= ARDY;
     }
     if (!fifo8_is_empty(&s->rx)) {
         s->status |= fifo8_num_used(&s->rx) > ((s->buffer >> 8) & 0x3f) ?
@@ -121,6 +133,7 @@ static void dra7_i2c_reset(DeviceState *dev)
     s->system_test = 0;
     memset(s->own, 0, sizeof(s->own));
     s->active = false;
+    s->rx_pending = false;
     dra7_i2c_update(s);
 }
 
@@ -144,6 +157,7 @@ static MemTxResult dra7_i2c_read(void *opaque, hwaddr offset,
 {
     DRA7I2CState *s = opaque;
 
+    /* DRA7's DATA register transfers one FIFO byte even for wider accesses. */
     if (offset == 0x9c && (size == 1 || size == 2 || size == 4)) {
         if (fifo8_is_empty(&s->rx)) {
             goto unsupported;
@@ -216,6 +230,7 @@ static MemTxResult dra7_i2c_write(void *opaque, hwaddr offset,
         if (s->active && !(s->control & TRX)) {
             goto unsupported;
         }
+        /* DATA[7:0] transfers one byte even on halfword/word accesses. */
         fifo8_push(&s->tx, value);
         dra7_i2c_pump(s);
         return MEMTX_OK;
@@ -290,7 +305,7 @@ static MemTxResult dra7_i2c_write(void *opaque, hwaddr offset,
         dra7_i2c_pump(s);
         break;
     case 0x98:
-        if (s->active) {
+        if (s->active || s->rx_pending) {
             goto unsupported;
         }
         s->count = value;
@@ -304,20 +319,28 @@ static MemTxResult dra7_i2c_write(void *opaque, hwaddr offset,
             goto unsupported;
         }
         if ((value & STT) && (!(value & I2C_EN) || !(value & MST) ||
-                              !s->count || s->active || s->address > 0x7f)) {
+                              !s->count || s->active || s->rx_pending ||
+                              s->address > 0x7f)) {
             goto unsupported;
         }
         if (!(value & I2C_EN)) {
             i2c_end_transfer(s->bus);
             s->status = 0;
             s->active = false;
+            s->rx_pending = false;
             fifo8_reset(&s->tx);
             fifo8_reset(&s->rx);
         }
         s->control = value & ~STT;
         if (value & STT) {
+            bool read = !(value & TRX);
+            int result;
+
             s->status &= ~(ARDY | NACK | BF);
-            if (i2c_start_transfer(s->bus, s->address, !(value & TRX))) {
+            result = i2c_start_transfer(s->bus, s->address, read);
+            trace_dra7_i2c_start(s->bus_name, s->address, read,
+                                 s->count, result);
+            if (result) {
                 s->status |= NACK;
                 dra7_i2c_end(s);
             } else {

@@ -38,3 +38,15 @@ generally involve:
 - **Common devices for Virtualization**: e.g. VirtIO and platform devices
 
 If unsure, the linked `security.rst` document provides authoritative guidance.
+
+## Commit Messages
+
+Never add `Co-authored-by` trailers or any other Copilot/AI attribution to
+commit messages.
+
+## Local Development
+
+Keep the normal checkout's `main` branch authoritative. Use temporary
+worktrees only for bounded experiments; reconcile and validate their intended
+changes in the normal checkout before publication. Do not push from a detached
+HEAD or leave unique development changes stranded in temporary worktrees.
